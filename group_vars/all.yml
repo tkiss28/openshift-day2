@@ -24,4 +24,4 @@ gitops_channel: latest
 mce_channel: stable-2.11
 
 # Unused IP ranges or CIDRs on the Dell SNO LAN, reserved outside DHCP.
-metallb_l2_addresses: []
+metallb_l2_addresses: [192.168.29.40-192.168.29.47]
