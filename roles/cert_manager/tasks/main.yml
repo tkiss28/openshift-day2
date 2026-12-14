@@ -84,7 +84,7 @@
   until: >
     webhook_endpoints.resources | length > 0
     and webhook_endpoints.resources[0].subsets | default([])
-    | selectattr('addresses') | list | length > 0
+    | selectattr('addresses', 'defined') | selectattr('addresses') | list | length > 0
   retries: 30
   delay: 10
 
