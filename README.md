@@ -85,11 +85,14 @@ the actual hardware.
 vi group_vars/all.yml
 ```
 
-Run all tasks in the playbook:
+Run the default day-2 tasks:
 
 ```
 ansible-playbook -i localhost, playbook.yml
 ```
+
+OpenShift GitOps and NooBaa are opt-in. A default run skips both and leaves
+any existing installations untouched.
 
 To run tasks selectively `--tags` or `--skip-tags` can be used:
 
@@ -101,8 +104,8 @@ To run tasks selectively `--tags` or `--skip-tags` can be used:
 | LVM Storage                         | `lvm`                | Installs the operator and creates an `LVMCluster` on the configured disk(s); wipe them manually first.                                                  |
 | OpenShift Virtualization (KubeVirt) | `kubevirt`           | Installs NMState and Virtualization, then maps `br-ex` to `localnet1` for an untagged external VM network.                                              |
 | KubeVirt smoke test                 | `kubevirt-smoketest` | Recreates a dedicated Fedora test VM, its untagged LAN attachment, and an LVM test disk on normal runs.                                                 |
-| OpenShift GitOps                    | `gitops`             | Installs the operator and prepares its default Argo CD instance for the demo.                                                                           |
-| NooBaa object storage               | `noobaa`             | Installs ODF's standalone object gateway on LVM PVCs, without Ceph OSDs or raw-disk changes.                                                            |
+| OpenShift GitOps                    | `gitops` (opt-in)    | Installs the operator and prepares its default Argo CD instance for the demo.                                                                           |
+| NooBaa object storage               | `noobaa` (opt-in)    | Installs ODF's standalone object gateway on LVM PVCs, without Ceph OSDs or raw-disk changes.                                                            |
 
 The default router certificate covers the console and routes under the default
 ingress domain that do not specify their own certificate. It does **not**
@@ -142,21 +145,27 @@ ansible-playbook -i localhost, playbook.yml --skip-tags kubevirt
 # Install NMState and Virtualization (including the bridge mapping)
 ansible-playbook -i localhost, playbook.yml --tags kubevirt
 
+# Install OpenShift GitOps
+ansible-playbook -i localhost, playbook.yml --tags gitops
+
+# Install NooBaa after LVM Storage is ready
+ansible-playbook -i localhost, playbook.yml --tags noobaa
+
 # Repair an operator on an unhealthy cluster without the readiness check
 ansible-playbook -i localhost, playbook.yml --tags kubevirt --skip-tags readiness
 ```
 
 ## KubeVirt smoke test
 
-The smoke test follows `kubevirt` in `playbook.yml`, before `gitops` and
-`noobaa`, and runs on every full playbook run. After `kubevirt` and `lvm` are
-ready, it can also run alone. Skipping `kubevirt` skips the smoke test too:
+The smoke test follows `kubevirt` in `playbook.yml` and runs by default.
+After `kubevirt` and `lvm` are ready, it can also run alone. Skipping `kubevirt`
+skips the smoke test too:
 
 ```sh
 ansible-playbook -i localhost, playbook.yml --tags kubevirt-smoketest
 ```
 
-**Every full run deletes the entire `kubevirt-smoke` namespace first.** Use it
+**The smoke test deletes the entire `kubevirt-smoke` namespace first.** Use it
 only for this test; do not put other workloads or data there. The playbook reads
 all `core` SSH public keys from MachineConfig `99-master-ssh` and gives their
 holders SSH access to the test VM. Optionally set `smoke_vm_password` in the

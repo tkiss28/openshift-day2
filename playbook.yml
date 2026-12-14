@@ -32,6 +32,6 @@
       tags: kubevirt-smoketest
       when: "'kubevirt' not in ansible_skip_tags"
     - role: gitops
-      tags: gitops
+      tags: [never, gitops]
     - role: noobaa
-      tags: noobaa
+      tags: [never, noobaa]
