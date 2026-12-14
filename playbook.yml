@@ -35,3 +35,7 @@
       tags: [never, gitops]
     - role: noobaa
       tags: [never, noobaa]
+    - role: metallb
+      tags: [never, metallb]
+    - role: mce
+      tags: [never, mce]

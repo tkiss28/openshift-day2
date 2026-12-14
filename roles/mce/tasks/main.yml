@@ -1,0 +1,87 @@
+---
+- name: Create multicluster engine namespace
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: multicluster-engine
+
+- name: Create multicluster engine OperatorGroup
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1
+      kind: OperatorGroup
+      metadata:
+        name: multicluster-engine
+        namespace: multicluster-engine
+      spec:
+        targetNamespaces:
+          - multicluster-engine
+
+- name: Subscribe to the multicluster engine operator
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: multicluster-engine
+        namespace: multicluster-engine
+      spec:
+        channel: "{{ mce_channel }}"
+        name: multicluster-engine
+        source: redhat-operators
+        sourceNamespace: openshift-marketplace
+
+- name: Wait for multicluster engine CSV to succeed
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    namespace: multicluster-engine
+  register: mce_csvs
+  until: >
+    mce_csvs.resources
+    | selectattr('metadata.name', 'match', 'multicluster-engine.*')
+    | map(attribute='status.phase') | select('equalto', 'Succeeded') | list | length > 0
+  retries: 60
+  delay: 10
+
+- name: Deploy standalone multicluster engine
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: multicluster.openshift.io/v1
+      kind: MultiClusterEngine
+      metadata:
+        name: multiclusterengine
+      spec: {}
+
+- name: Wait for multicluster engine to become Available
+  kubernetes.core.k8s_info:
+    api_version: multicluster.openshift.io/v1
+    kind: MultiClusterEngine
+    name: multiclusterengine
+  register: mce_status
+  until: >
+    mce_status.resources | length > 0
+    and mce_status.resources[0].status.phase | default('') == 'Available'
+  retries: 90
+  delay: 10
+
+- name: Wait for the default HyperShift add-on on local-cluster
+  kubernetes.core.k8s_info:
+    api_version: addon.open-cluster-management.io/v1alpha1
+    kind: ManagedClusterAddOn
+    name: hypershift-addon
+    namespace: local-cluster
+  register: mce_hypershift
+  until: >
+    mce_hypershift.resources | length > 0
+    and mce_hypershift.resources[0].status.conditions | default([])
+    | selectattr('type', 'equalto', 'Available')
+    | selectattr('status', 'equalto', 'True') | list | length > 0
+  retries: 60
+  delay: 10

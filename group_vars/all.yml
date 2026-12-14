@@ -20,3 +20,8 @@ cert_manager_channel: stable-v1
 
 gitops_namespace: openshift-gitops-operator
 gitops_channel: latest
+
+mce_channel: stable-2.11
+
+# Unused IP ranges or CIDRs on the Dell SNO LAN, reserved outside DHCP.
+metallb_l2_addresses: []

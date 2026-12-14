@@ -1,0 +1,108 @@
+---
+- name: Require reserved LAN addresses for MetalLB
+  ansible.builtin.assert:
+    that:
+      - metallb_l2_addresses is sequence
+      - metallb_l2_addresses is not mapping
+      - metallb_l2_addresses is not string
+      - metallb_l2_addresses | length > 0
+      - metallb_l2_addresses | reject('string') | list | length == 0
+    fail_msg: Set metallb_l2_addresses to a non-empty list of unused LAN ranges or CIDRs outside DHCP.
+
+- name: Create MetalLB namespace
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: metallb-system
+
+- name: Create MetalLB OperatorGroup
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1
+      kind: OperatorGroup
+      metadata:
+        name: metallb-operator
+        namespace: metallb-system
+
+- name: Subscribe to the MetalLB operator
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: metallb-operator-sub
+        namespace: metallb-system
+      spec:
+        channel: stable
+        name: metallb-operator
+        source: redhat-operators
+        sourceNamespace: openshift-marketplace
+
+- name: Wait for MetalLB CSV to succeed
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    namespace: metallb-system
+  register: metallb_csvs
+  until: >
+    metallb_csvs.resources
+    | selectattr('metadata.name', 'match', 'metallb-operator.*')
+    | map(attribute='status.phase') | select('equalto', 'Succeeded') | list | length > 0
+  retries: 60
+  delay: 10
+
+- name: Deploy MetalLB
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: metallb.io/v1beta1
+      kind: MetalLB
+      metadata:
+        name: metallb
+        namespace: metallb-system
+
+- name: Wait for the MetalLB controller and speaker to become available
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: "{{ item.kind }}"
+    name: "{{ item.name }}"
+    namespace: metallb-system
+  loop:
+    - {kind: Deployment, name: controller, available: availableReplicas}
+    - {kind: DaemonSet, name: speaker, available: numberAvailable}
+  register: metallb_workload
+  until: >
+    metallb_workload.resources | length > 0
+    and metallb_workload.resources[0].status[item.available] | default(0) | int > 0
+  retries: 60
+  delay: 10
+
+- name: Create MetalLB LAN address pool
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: metallb.io/v1beta1
+      kind: IPAddressPool
+      metadata:
+        name: hcp-lan
+        namespace: metallb-system
+      spec:
+        addresses: "{{ metallb_l2_addresses }}"
+
+- name: Advertise the MetalLB LAN pool over Layer 2
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: metallb.io/v1beta1
+      kind: L2Advertisement
+      metadata:
+        name: hcp-lan
+        namespace: metallb-system
+      spec:
+        ipAddressPools:
+          - hcp-lan

@@ -91,8 +91,8 @@ Run the default day-2 tasks:
 ansible-playbook -i localhost, playbook.yml
 ```
 
-OpenShift GitOps and NooBaa are opt-in. A default run skips both and leaves
-any existing installations untouched.
+OpenShift GitOps, NooBaa, MetalLB, and multicluster engine are opt-in. A
+default run skips them and leaves any existing installations untouched.
 
 To run tasks selectively `--tags` or `--skip-tags` can be used:
 
@@ -106,6 +106,8 @@ To run tasks selectively `--tags` or `--skip-tags` can be used:
 | KubeVirt smoke test                 | `kubevirt-smoketest` | Recreates a dedicated Fedora test VM, its untagged LAN attachment, and an LVM test disk on normal runs.                                                 |
 | OpenShift GitOps                    | `gitops` (opt-in)    | Installs the operator and prepares its default Argo CD instance for the demo.                                                                           |
 | NooBaa object storage               | `noobaa` (opt-in)    | Installs ODF's standalone object gateway on LVM PVCs, without Ceph OSDs or raw-disk changes.                                                            |
+| MetalLB                             | `metallb` (opt-in)   | Installs MetalLB and advertises a reserved LAN address pool over Layer 2.                                                                                |
+| Multicluster engine / HyperShift    | `mce` (opt-in)       | Installs standalone multicluster engine and waits for its default HyperShift add-on on `local-cluster`.                                                   |
 
 The default router certificate covers the console and routes under the default
 ingress domain that do not specify their own certificate. It does **not**
@@ -154,6 +156,39 @@ ansible-playbook -i localhost, playbook.yml --tags noobaa
 # Repair an operator on an unhealthy cluster without the readiness check
 ansible-playbook -i localhost, playbook.yml --tags kubevirt --skip-tags readiness
 ```
+
+## Hosted control planes on the Dell SNO
+
+This is a **lab-only** setup. The [OpenShift 4.21 support matrix](https://docs.redhat.com/en/documentation/openshift_container_platform/4.21/html/hosted_control_planes/preparing-to-deploy-hosted-control-planes)
+excludes single-node management clusters. The host, guest control plane, and
+KubeVirt worker VMs share one machine, so there is no node failover. Local
+LVMS storage does not provide the shared RWX storage needed for live migration.
+
+1. Confirm the current `oc` context points to the Dell SNO and that OpenShift
+   Virtualization and the default LVMS StorageClass are ready. These roles do
+   not reinstall them. The `mce` role uses `stable-2.11` for OpenShift 4.21;
+   do not use it to install a second MCE on an existing RHACM or MCE hub.
+2. Set `metallb_l2_addresses` in `group_vars/all.yml` to unused IP ranges or
+   CIDRs on the node's LAN. Reserve them outside DHCP and exclude existing
+   host IPs and VIPs. The pool is not restricted to HyperShift services.
+
+   ```yaml
+   metallb_l2_addresses:
+     - 192.0.2.40-192.0.2.49  # Example only; replace with your reserved LAN range.
+   ```
+
+3. Install MetalLB and MCE without rerunning KubeVirt or its smoke test:
+
+   ```sh
+   ansible-playbook -i localhost, playbook.yml --tags metallb,mce
+   ```
+
+These roles prepare the management cluster; they do not create a hosted
+cluster, change the management router's wildcard-route policy, or configure
+DNS. Before creating a guest, follow Red Hat's [KubeVirt hosted cluster guide](https://docs.redhat.com/en/documentation/red_hat_openshift/4.21/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro)
+for wildcard routes and ingress DNS. Use `hcp create cluster kubevirt` with a
+valid OpenShift pull-secret file, a compatible release image, and
+`--etcd-storage-class lvms-vg1` (or your configured LVMS class).
 
 ## KubeVirt smoke test
 
