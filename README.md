@@ -3,11 +3,9 @@
 Day-2 configuration for OpenShift clusters, to install common operators and get
 the cluster from an freshly installed state to a consumable state.
 
-Ongoing, noncritical cluster tuning lives in the sibling
-[openshift-infra](https://github.com/tkiss28/openshift-infra) GitOps repo. This
-playbook keeps bootstrap and critical infrastructure in Ansible; the Dell SNO's
-pod limit and Argo CD controller memory settings are now managed there, not by
-this playbook.
+Ansible manages bootstrap and critical infrastructure, including the Dell SNO
+pod limit. The sibling [openshift-infra](https://github.com/tkiss28/openshift-infra)
+GitOps repo manages the Argo CD controller's memory settings.
 
 ## Prerequisites
 
@@ -102,6 +100,7 @@ To run tasks selectively `--tags` or `--skip-tags` can be used:
 | Local HTPasswd admin                | `auth`               | Creates the user, grants `cluster-admin`, and waits for the OAuth rollout if the identity provider changes.                                             |
 | cert-manager + Let's Encrypt        | `cert-manager`       | Installs the operator, issues a certificate for the default ingress domain and its wildcard via Cloudflare DNS-01, then configures the default router.  |
 | LVM Storage                         | `lvm`                | Installs the operator and creates an `LVMCluster` on the configured disk(s); wipe them manually first.                                                  |
+| Master node pod limit               | `podlimit`           | Sets `maxPods` to 500 and disables the per-core cap on master nodes; waits for the new limit to take effect.                                               |
 | OpenShift Virtualization (KubeVirt) | `kubevirt`           | Installs NMState and Virtualization, then maps `br-ex` to `localnet1` for an untagged external VM network.                                              |
 | KubeVirt smoke test                 | `kubevirt-smoketest` | Recreates a dedicated Fedora test VM, its untagged LAN attachment, and an LVM test disk on normal runs.                                                 |
 | OpenShift GitOps                    | `gitops` (opt-in)    | Installs the operator and prepares its default Argo CD instance for the demo.                                                                           |
@@ -118,6 +117,11 @@ later renewals hot-reload the secret. After a change, the role waits for the
 router deployment to roll out and for all ClusterOperators to report Available,
 not Progressing, and not Degraded. It does not restart the ingress operator
 manually.
+
+The `podlimit` role runs by default before Virtualization. Applying a kubelet
+change through the Machine Config Operator can reboot the Dell SNO and
+interrupt its API. Use a maintenance window when the limit needs to change.
+Use `--skip-tags podlimit` on clusters where you do not want this setting.
 
 The `gitops` role grants the default Argo CD application-controller
 `cluster-admin` to deploy ssc-demo's cluster-scoped resources. Run only with
@@ -143,6 +147,9 @@ For example:
 ```
 # Fresh install without OpenShift Virtualization or its smoke test
 ansible-playbook -i localhost, playbook.yml --skip-tags kubevirt
+
+# Apply only the master node pod limit
+ansible-playbook -i localhost, playbook.yml --tags podlimit
 
 # Install NMState and Virtualization (including the bridge mapping)
 ansible-playbook -i localhost, playbook.yml --tags kubevirt
