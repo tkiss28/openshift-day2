@@ -54,7 +54,7 @@ hcp_root_volume_size: 100
 # Seconds to show what is about to be destroyed before destroying it. Ctrl-C
 # then A aborts during the countdown. Set to 0 in automation; without a
 # terminal the countdown just elapses and the destroy proceeds.
-hcp_destroy_delay: 5
+hcp_destroy_delay: 30
 # Certificates live on the hub and outlive the cluster, which keeps rebuilds
 # under Let's Encrypt's duplicate-certificate limit. Only set this when a
 # cluster name is retired for good.
