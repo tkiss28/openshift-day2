@@ -1,0 +1,54 @@
+---
+- name: Require a hosted cluster name and namespace
+  ansible.builtin.assert:
+    that:
+      - hcp_name is defined
+      - hcp_name is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+      - hcp_namespace is defined
+      - hcp_namespace | length > 0
+    fail_msg: Set hcp_name to a DNS label and hcp_namespace to the namespace holding the HostedCluster.
+
+- name: Read the target cluster's control plane topology
+  kubernetes.core.k8s_info:
+    api_version: config.openshift.io/v1
+    kind: Infrastructure
+    name: cluster
+  register: hcp_target_infrastructure
+
+# A hosted cluster is the one cluster that reports its control plane as
+# External. Reaching this role from one means KUBECONFIG points at the guest,
+# and every hostname derived below would be wrong.
+- name: Check the target is a management cluster, not a hosted one
+  ansible.builtin.assert:
+    that:
+      - hcp_target_infrastructure.resources | length == 1
+      - hcp_target_infrastructure.resources[0].status.controlPlaneTopology | default('') != 'External'
+    fail_msg: >-
+      KUBECONFIG points at a hosted cluster, not at a hub. Point it at the
+      cluster that hosts it, for example ~/.kube/clusters/megakecske.
+
+- name: Read the hub ingress controller domain
+  kubernetes.core.k8s_info:
+    api_version: operator.openshift.io/v1
+    kind: IngressController
+    name: default
+    namespace: openshift-ingress-operator
+  register: hcp_hub_ingress
+
+- name: Check the hub ingress controller domain
+  ansible.builtin.assert:
+    that:
+      - hcp_hub_ingress.resources | length == 1
+      - hcp_hub_ingress.resources[0].status.domain | default('') | length > 3
+    fail_msg: The hub IngressController must report its domain before a hosted cluster can be exposed.
+
+# api-<name> keeps the API one label under the hub's apps domain, so the hub's
+# existing wildcard certificate covers it. api.<name>.<apps domain> would be two
+# labels deep and would need a new certificate for every cluster.
+- name: Derive the hosted cluster names and hostnames
+  ansible.builtin.set_fact:
+    hcp_hub_apps_domain: "{{ hcp_hub_ingress.resources[0].status.domain }}"
+    hcp_api_host: "api-{{ hcp_name }}.{{ hcp_hub_ingress.resources[0].status.domain }}"
+    hcp_guest_apps_domain: "apps.{{ hcp_name }}.{{ hcp_hub_ingress.resources[0].status.domain }}"
+    hcp_cp_namespace: "{{ hcp_namespace }}-{{ hcp_name }}"
+    hcp_kubeconfig: "{{ hcp_kubeconfig_dir | expanduser }}/{{ hcp_name }}"

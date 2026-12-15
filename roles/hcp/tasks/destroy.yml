@@ -1,0 +1,109 @@
+---
+- name: Derive the hosted cluster names and hostnames
+  ansible.builtin.import_tasks: facts.yml
+
+- name: Look for the hosted cluster
+  kubernetes.core.k8s_info:
+    api_version: hypershift.openshift.io/v1beta1
+    kind: HostedCluster
+    name: "{{ hcp_name }}"
+    namespace: "{{ hcp_namespace }}"
+  register: hcp_doomed
+
+# Names the hub as well as the cluster: the mistake this guards against is
+# being right about the cluster name and wrong about which cluster you are
+# talking to. A separate task because pause ignores its prompt when seconds
+# is set, and prompting without seconds would hang a non-interactive run.
+- name: Announce what is about to be destroyed
+  ansible.builtin.debug:
+    msg:
+      - 'ABOUT TO DESTROY hosted cluster "{{ hcp_name }}" in namespace "{{ hcp_namespace }}"'
+      - "Hub:                     {{ hcp_hub_apps_domain }}"
+      - "Control plane namespace: {{ hcp_cp_namespace }}"
+      - "Certificates:            {{ 'deleted, hcp_purge_certs is set' if hcp_purge_certs | bool else 'kept' }}"
+  when: hcp_doomed.resources | length > 0
+
+- name: Give a window to abort the destroy
+  ansible.builtin.pause:
+    seconds: "{{ hcp_destroy_delay }}"
+  when:
+    - hcp_doomed.resources | length > 0
+    - hcp_destroy_delay | int > 0
+
+# Also removes the control plane namespace, and with it the API route.
+#
+# --destroy-cloud-resources (the CLI default) asks the still-running control
+# plane to delete the guest's LoadBalancer Services and PVCs before finalizing.
+# On a cloud platform that stops real resources leaking; here every one of them
+# lives in the control plane namespace, which is deleted straight afterwards,
+# so it is minutes spent tidying something about to be thrown away.
+- name: Destroy the hosted cluster
+  ansible.builtin.command:
+    argv:
+      - hcp
+      - destroy
+      - cluster
+      - kubevirt
+      - --name={{ hcp_name }}
+      - --namespace={{ hcp_namespace }}
+      - --destroy-cloud-resources=false
+  register: hcp_destroy
+  # On KubeVirt the CLI has no platform-specific teardown of its own: after
+  # deleting the HostedCluster it only polls, bounded by --cluster-grace-period,
+  # and giving up changes nothing server-side. A deadline here means "still
+  # going", not "failed", so the waits below are the real gate.
+  failed_when:
+    - hcp_destroy.rc != 0
+    - "'context deadline exceeded' not in hcp_destroy.stderr"
+  when: hcp_doomed.resources | length > 0
+  changed_when: true
+
+- name: Wait for the hosted cluster to go away
+  kubernetes.core.k8s_info:
+    api_version: hypershift.openshift.io/v1beta1
+    kind: HostedCluster
+    name: "{{ hcp_name }}"
+    namespace: "{{ hcp_namespace }}"
+  register: hcp_gone
+  until: hcp_gone.resources | default([]) | length == 0
+  retries: 90
+  delay: 10
+  when: hcp_doomed.resources | length > 0
+
+# A namespace still Terminating would collide with the next create.
+- name: Wait for the control plane namespace to go away
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Namespace
+    name: "{{ hcp_cp_namespace }}"
+  register: hcp_cp_namespace_gone
+  until: hcp_cp_namespace_gone.resources | default([]) | length == 0
+  retries: 90
+  delay: 10
+  when: hcp_doomed.resources | length > 0
+
+- name: Remove the hosted cluster kubeconfig
+  ansible.builtin.file:
+    path: "{{ hcp_kubeconfig }}"
+    state: absent
+
+# Kept by default: reusing them on the next build of the same cluster name is
+# what keeps rebuilds under Let's Encrypt's duplicate-certificate limit. The
+# shared hub-apps-wildcard is never removed, other hosted clusters use it.
+- name: Remove the hosted cluster certificate
+  kubernetes.core.k8s:
+    state: absent
+    api_version: cert-manager.io/v1
+    kind: Certificate
+    name: "{{ hcp_name }}-apps"
+    namespace: "{{ hcp_namespace }}"
+  when: hcp_purge_certs | bool
+
+- name: Remove the hosted cluster certificate secret
+  kubernetes.core.k8s:
+    state: absent
+    api_version: v1
+    kind: Secret
+    name: "{{ hcp_name }}-apps-tls"
+    namespace: "{{ hcp_namespace }}"
+  when: hcp_purge_certs | bool

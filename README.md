@@ -99,14 +99,14 @@ To run tasks selectively `--tags` or `--skip-tags` can be used:
 | Cluster readiness check             | `readiness` (always) | Checks all ClusterOperators are Available, not Progressing, and not Degraded before any tasks run; at most 30 seconds per condition (90 seconds total). |
 | Local HTPasswd admin                | `auth`               | Creates the user, grants `cluster-admin`, and waits for the OAuth rollout if the identity provider changes.                                             |
 | cert-manager + Let's Encrypt        | `cert-manager`       | Installs the operator, issues a certificate for the default ingress domain and its wildcard via Cloudflare DNS-01, then configures the default router.  |
-| LVM Storage                         | `lvm`                | Installs the operator and creates an `LVMCluster` on the configured disk(s); wipe them manually first.                                                  |
+| LVM Storage                         | `lvm`                | Installs the operator and creates an `LVMCluster` on the configured disk(s); wipe them manually first. Adds an `Immediate` StorageClass over the same volume group and makes it the cluster default (see hosted clusters below). |
 | Master node pod limit               | `podlimit`           | Sets `maxPods` to 500 and disables the per-core cap on master nodes; waits for the new limit to take effect.                                               |
 | OpenShift Virtualization (KubeVirt) | `kubevirt`           | Installs NMState and Virtualization, then maps `br-ex` to `localnet1` for an untagged external VM network.                                              |
 | KubeVirt smoke test                 | `kubevirt-smoketest` | Recreates a dedicated Fedora test VM, its untagged LAN attachment, and an LVM test disk on normal runs.                                                 |
 | OpenShift GitOps                    | `gitops` (opt-in)    | Installs the operator and prepares its default Argo CD instance for the demo.                                                                           |
 | NooBaa object storage               | `noobaa` (opt-in)    | Installs ODF's standalone object gateway on LVM PVCs, without Ceph OSDs or raw-disk changes.                                                            |
 | MetalLB                             | `metallb` (opt-in)   | Installs MetalLB and advertises a reserved LAN address pool over Layer 2.                                                                                |
-| Multicluster engine / HyperShift    | `mce` (opt-in)       | Installs standalone multicluster engine and waits for its default HyperShift add-on on `local-cluster`.                                                   |
+| Multicluster engine / HyperShift    | `mce` (opt-in)       | Installs standalone multicluster engine, waits for its default HyperShift add-on on `local-cluster`, and allows wildcard routes so hosted cluster ingress can pass through the router. |
 
 The default router certificate covers the console and routes under the default
 ingress domain that do not specify their own certificate. It does **not**
@@ -233,3 +233,114 @@ ssh -i ~/.ssh/<matching-private-key> fedora@<lan-ip>
 # When finished (or if a run was interrupted):
 oc delete namespace kubevirt-smoke
 ```
+
+## Throwaway hosted clusters
+
+`hcp.yml` creates and destroys KubeVirt hosted clusters on this hub, so a
+pattern or demo always starts from a clean cluster instead of fighting the
+leftovers of a previous uninstall. It is a separate playbook because it manages
+a cluster's lifecycle, not the day-2 configuration of one you already have.
+
+Prerequisites on the hub, in this order: `mce` (which also allows the wildcard
+routes a hosted cluster's ingress passes through), `metallb`, and
+`cert-manager` (hosted cluster certificates are issued here, by the hub's
+`letsencrypt` ClusterIssuer). The `hcp` CLI must be on `PATH`, and the
+OpenShift pull secret saved where `hcp_pull_secret` points:
+
+```sh
+# from console.redhat.com/openshift/install/pull-secret
+install -m 0600 ~/Downloads/pull-secret ~/.config/openshift-pull-secret
+```
+
+Nothing runs without an explicit tag, so a bare `ansible-playbook hcp.yml` is a
+no-op:
+
+```sh
+ansible-playbook -i localhost, hcp.yml --tags create
+ansible-playbook -i localhost, hcp.yml --tags destroy
+```
+
+Review the `hcp_*` settings in `group_vars/all.yml` first. Everything is keyed
+off `hcp_name`, so two hosted clusters never collide, and a differently sized
+one is an override rather than an edit:
+
+```sh
+ansible-playbook -i localhost, hcp.yml --tags create \
+  -e hcp_name=big -e hcp_cores=16 -e hcp_memory=64Gi
+# repeat combinations are easier in a file
+ansible-playbook -i localhost, hcp.yml --tags create -e @vars/big.yml
+```
+
+`hcp_release_image` is pinned on purpose. A floating `--release-stream` resolves
+at creation time, so two clusters built a week apart are not the same cluster
+and a failure becomes ambiguous between your own change and a new z-stream.
+Bump it deliberately; the hub supports the versions listed in the
+`supported-versions` ConfigMap in the `hypershift` namespace.
+
+### API access and certificates
+
+`create` reaches the hosted API over the hub's router rather than the control
+plane's LoadBalancer address, which is only reachable on the LAN. It adds a
+passthrough route at `api-<name>.<hub apps domain>` and writes
+`~/.kube/clusters/<name>` pointing at it, with no `certificate-authority-data`,
+so the system trust store validates a real certificate and no
+`--insecure-skip-tls-verify` is needed anywhere.
+
+The dash in `api-<name>` is deliberate. It keeps the API exactly one label under
+the hub's apps domain, where the hub's existing wildcard certificate already
+covers it; `api.<name>.<apps domain>` would be two labels deep and would need a
+new certificate for every cluster.
+
+Two certificates are issued on the hub, into `hcp_namespace`:
+
+| Certificate         | Covers                                  | Scope                                        |
+| ------------------- | --------------------------------------- | -------------------------------------------- |
+| `hub-apps-wildcard` | `*.<hub apps domain>`                   | shared by every hosted cluster's API endpoint |
+| `<name>-apps`       | `*.apps.<name>.<hub apps domain>`       | one per cluster name; all of its app routes   |
+
+The second is copied into the hosted cluster's `openshift-ingress` and set as
+the router's default certificate, which covers every route in the cluster. This
+is why cert-manager is **not** installed in the hosted cluster: one less
+operator competing with whatever the cluster is there to test, and the
+certificate is issued over DNS-01 before the cluster it belongs to exists.
+
+`destroy` deliberately keeps both certificates. Let's Encrypt allows only a
+handful of duplicate certificates for an identical name set per week, so
+reissuing on every rebuild would start failing after a few cycles; reusing the
+hub's copy removes that ceiling. Set `hcp_purge_certs=true` only when a cluster
+name is retired for good. The shared `hub-apps-wildcard` is never removed.
+
+The copy inside a hosted cluster does not follow hub renewals. That is fine for
+a cluster that lives days or weeks; run `--tags create` again on one that
+outlives its certificate's 90 days.
+
+### Guest PVCs stall on PendingPopulation
+
+With a `WaitForFirstConsumer` default StorageClass on the hub, guest PVCs can
+take 10 to 15 minutes to bind and the KubeVirt CSI controller logs `client rate
+limiter Wait returned an error: context deadline exceeded`. CDI reports the
+backing DataVolume as `PendingPopulation`, and the driver in OpenShift 4.21.46
+does not accept that phase
+([kubevirt/csi-driver#405](https://github.com/kubevirt/csi-driver/issues/405)).
+It is a regression from #383 (merged 2026-10-12); the fix, #406 (2026-11-25),
+is not in any released payload, so a **newer** OpenShift does not help and a
+**newer** one is more likely to carry the regression without the fix.
+
+Nothing in the `hcp` role addresses this, because nothing there needs to. The
+KubeVirt CSI driver creates its backing DataVolumes without naming a
+StorageClass, so they land on whatever the hub's default class is. The `lvm`
+role therefore makes `lvms_immediate_storage_class` the default and takes that
+flag off the LVMS-owned class, which it must, since LVMS re-asserts it.
+
+Measured on this hub with a blank DataVolume: `Succeeded` in under 20 seconds
+on the Immediate class, still `PendingPopulation` after a minute on
+`lvms-vg1`. Set `lvms_immediate_storage_class` to `""` on a multi-node hub:
+there, `WaitForFirstConsumer` is doing real work, keeping the logical volume on
+the node the scheduler picked for the pod.
+
+Changing the default affects new volumes only. Existing claims keep the class
+they were bound with, so a hub that already has hosted clusters needs them
+rebuilt, or their stuck backing PVCs annotated once with
+`cdi.kubevirt.io/storage.bind.immediate.requested=true` as a one-off recovery.
+Do not automate that annotation: it is a race against the driver, one PVC at a
+time, where the default class makes the race never start.

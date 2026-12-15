@@ -7,6 +7,16 @@ lvms_channel: stable-4.21
 lvms_vg_name: vg1
 lvms_device_paths:
   - /dev/nvme0n1
+# LVMS only emits a WaitForFirstConsumer StorageClass and has no knob to change
+# that. CDI then reports backing DataVolumes as PendingPopulation, which the
+# KubeVirt CSI driver in OpenShift 4.21.46 does not accept, and hosted cluster
+# PVCs take 10-15 minutes to bind (kubevirt/csi-driver#405). This second class
+# over the same volume group binds immediately and becomes the cluster default.
+# WaitForFirstConsumer exists so the scheduler picks the node before the logical
+# volume is cut; on a single-node hub there is no node to choose, so it costs
+# nothing to give up. Set to "" on a multi-node hub, where Immediate can pin a
+# volume to a node the pod cannot be scheduled on.
+lvms_immediate_storage_class: lvms-vg1-immediate
 
 odf_channel: stable-4.21
 
@@ -25,3 +35,27 @@ mce_channel: stable-2.11
 
 # Unused IP ranges or CIDRs on the Dell SNO LAN, reserved outside DHCP.
 metallb_l2_addresses: [192.168.29.40-192.168.29.47]
+
+# Throwaway KubeVirt hosted clusters (hcp.yml). Everything is keyed off
+# hcp_name, so two hosted clusters never collide; override on the command line
+# for a differently sized one.
+hcp_name: tssc-hcp
+hcp_namespace: tssc-hosted
+hcp_kubeconfig_dir: ~/.kube/clusters
+hcp_pull_secret: ~/.config/openshift-pull-secret
+# Pinned on purpose: a floating stream makes a pattern failure ambiguous
+# between your own change and a new z-stream. Bump deliberately.
+hcp_release_image: quay.io/openshift-release-dev/ocp-release:4.21.46-multi
+hcp_control_plane_availability_policy: SingleReplica
+hcp_node_pool_replicas: 3
+hcp_cores: 8
+hcp_memory: 32Gi
+hcp_root_volume_size: 100
+# Seconds to show what is about to be destroyed before destroying it. Ctrl-C
+# then A aborts during the countdown. Set to 0 in automation; without a
+# terminal the countdown just elapses and the destroy proceeds.
+hcp_destroy_delay: 5
+# Certificates live on the hub and outlive the cluster, which keeps rebuilds
+# under Let's Encrypt's duplicate-certificate limit. Only set this when a
+# cluster name is retired for good.
+hcp_purge_certs: false

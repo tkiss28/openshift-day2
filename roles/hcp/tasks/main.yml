@@ -1,0 +1,8 @@
+---
+- name: Create a hosted cluster
+  ansible.builtin.import_tasks: create.yml
+  tags: [never, create]
+
+- name: Destroy a hosted cluster
+  ansible.builtin.import_tasks: destroy.yml
+  tags: [never, destroy]

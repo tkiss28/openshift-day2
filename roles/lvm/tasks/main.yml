@@ -70,7 +70,9 @@
                 name: thin-pool-1
                 sizePercent: 90
                 overprovisionRatio: 10
-              default: true
+              # LVMS re-asserts this annotation on its own class, so it has to
+              # give up being default for the Immediate class below to hold it.
+              default: "{{ lvms_immediate_storage_class | length == 0 }}"
 
 - name: Wait for LVMCluster to be Ready
   kubernetes.core.k8s_info:
@@ -85,3 +87,58 @@
     and lvmcluster_status.resources[0].status.state == "Ready"
   retries: 45
   delay: 10
+
+# volumeBindingMode is immutable and LVMS owns its own class, so this is a
+# second class over the same volume group rather than an edit to lvms-vg1.
+- name: Create an Immediate-binding storage class as the cluster default
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: "{{ lvms_immediate_storage_class }}"
+        annotations:
+          storageclass.kubernetes.io/is-default-class: "true"
+          description: Immediate binding, so CDI does not park DataVolumes in PendingPopulation
+      provisioner: topolvm.io
+      parameters:
+        csi.storage.k8s.io/fstype: xfs
+        topolvm.io/device-class: "{{ lvms_vg_name }}"
+      reclaimPolicy: Delete
+      allowVolumeExpansion: true
+      volumeBindingMode: Immediate
+  when: lvms_immediate_storage_class | length > 0
+
+# LVMS writes this annotation when it first creates the class and never touches
+# it again, so deviceClasses[].default only decides what a fresh install gets.
+# On a cluster that already has the class, it has to be taken off here.
+- name: Take the default flag off the LVMS storage class
+  kubernetes.core.k8s:
+    state: present
+    merge_type: merge
+    definition:
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: lvms-{{ lvms_vg_name }}
+        annotations:
+          storageclass.kubernetes.io/is-default-class: "false"
+  when: lvms_immediate_storage_class | length > 0
+
+- name: Check exactly one storage class is marked default
+  kubernetes.core.k8s_info:
+    api_version: storage.k8s.io/v1
+    kind: StorageClass
+  register: lvms_storage_classes
+  # dict2items rather than selectattr on the annotation name: selectattr reads
+  # dots as nested attributes, and this key is full of them.
+  until: >
+    (lvms_storage_classes.resources | default([])
+     | map(attribute='metadata.annotations', default={})
+     | map('dict2items') | list | flatten)
+    | selectattr('key', 'equalto', 'storageclass.kubernetes.io/is-default-class')
+    | selectattr('value', 'equalto', 'true')
+    | list | length == 1
+  retries: 12
+  delay: 5

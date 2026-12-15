@@ -85,3 +85,39 @@
     | selectattr('status', 'equalto', 'True') | list | length > 0
   retries: 60
   delay: 10
+
+# A KubeVirt hosted cluster with baseDomainPassthrough reaches its routes
+# through one Subdomain route on this router. Without this the guest has no
+# ingress at all and its console ClusterOperator never becomes available.
+- name: Allow wildcard routes so hosted cluster ingress can pass through
+  kubernetes.core.k8s:
+    state: present
+    merge_type: merge
+    definition:
+      apiVersion: operator.openshift.io/v1
+      kind: IngressController
+      metadata:
+        name: default
+        namespace: openshift-ingress-operator
+      spec:
+        routeAdmission:
+          wildcardPolicy: WildcardsAllowed
+
+- name: Wait for the router to accept wildcard routes
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: router-default
+    namespace: openshift-ingress
+  register: mce_router
+  until: >
+    mce_router.resources | length > 0
+    and mce_router.resources[0].spec.template.spec.containers[0].env | default([])
+    | selectattr('name', 'equalto', 'ROUTER_ALLOW_WILDCARD_ROUTES')
+    | selectattr('value', 'equalto', 'true') | list | length > 0
+    and mce_router.resources[0].status.updatedReplicas | default(0) | int
+      >= mce_router.resources[0].spec.replicas | default(1) | int
+    and mce_router.resources[0].status.availableReplicas | default(0) | int
+      >= mce_router.resources[0].spec.replicas | default(1) | int
+  retries: 30
+  delay: 5

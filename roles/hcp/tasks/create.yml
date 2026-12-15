@@ -1,0 +1,381 @@
+---
+- name: Derive the hosted cluster names and hostnames
+  ansible.builtin.import_tasks: facts.yml
+
+- name: Require a pinned release image
+  ansible.builtin.assert:
+    that:
+      - hcp_release_image is defined
+      - hcp_release_image is search(':') or hcp_release_image is search('@sha256:')
+    fail_msg: Set hcp_release_image to a pinned release, for example quay.io/openshift-release-dev/ocp-release:4.21.46-multi.
+
+- name: Look for the OpenShift pull secret
+  ansible.builtin.stat:
+    path: "{{ hcp_pull_secret | expanduser }}"
+  register: hcp_pull_secret_file
+
+- name: Require the OpenShift pull secret
+  ansible.builtin.assert:
+    that: hcp_pull_secret_file.stat.exists
+    fail_msg: >-
+      Save the pull secret from console.redhat.com/openshift/install/pull-secret
+      to {{ hcp_pull_secret }}, or point hcp_pull_secret somewhere else.
+
+- name: Read the Let's Encrypt ClusterIssuer on the hub
+  kubernetes.core.k8s_info:
+    api_version: cert-manager.io/v1
+    kind: ClusterIssuer
+    name: letsencrypt
+  register: hcp_issuer
+
+- name: Check the Let's Encrypt ClusterIssuer is Ready
+  ansible.builtin.assert:
+    that: >
+      hcp_issuer.resources | length > 0
+      and hcp_issuer.resources[0].status.conditions | default([])
+      | selectattr('type', 'equalto', 'Ready')
+      | selectattr('status', 'equalto', 'True') | list | length > 0
+    fail_msg: Run the cert-manager role on the hub first; hosted cluster certificates are issued there, not in the guest.
+
+- name: Create the hosted cluster namespace
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ hcp_namespace }}"
+
+# Shared by every hosted cluster's API endpoint, so the number of Let's Encrypt
+# issuances does not grow with the number of clusters or rebuilds.
+- name: Request the shared hub wildcard certificate for hosted cluster APIs
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: hub-apps-wildcard
+        namespace: "{{ hcp_namespace }}"
+      spec:
+        secretName: hub-apps-wildcard-tls
+        dnsNames:
+          - "{{ hcp_hub_apps_domain }}"
+          - "*.{{ hcp_hub_apps_domain }}"
+        issuerRef:
+          kind: ClusterIssuer
+          name: letsencrypt
+
+# DNS-01, so this is issued before the cluster it belongs to exists, and it
+# survives `hcp destroy` because it lives in the hub's namespace.
+- name: Request the wildcard certificate for the hosted cluster's routes
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: "{{ hcp_name }}-apps"
+        namespace: "{{ hcp_namespace }}"
+      spec:
+        secretName: "{{ hcp_name }}-apps-tls"
+        dnsNames:
+          - "{{ hcp_guest_apps_domain }}"
+          - "*.{{ hcp_guest_apps_domain }}"
+        issuerRef:
+          kind: ClusterIssuer
+          name: letsencrypt
+
+- name: Wait for the hosted cluster certificates to be Ready
+  kubernetes.core.k8s_info:
+    api_version: cert-manager.io/v1
+    kind: Certificate
+    name: "{{ item }}"
+    namespace: "{{ hcp_namespace }}"
+  loop:
+    - hub-apps-wildcard
+    - "{{ hcp_name }}-apps"
+  register: hcp_certificates
+  until: >
+    hcp_certificates.resources | length > 0
+    and hcp_certificates.resources[0].status.conditions | default([])
+    | selectattr('type', 'equalto', 'Ready')
+    | selectattr('status', 'equalto', 'True')
+    | selectattr('observedGeneration', 'equalto', hcp_certificates.resources[0].metadata.generation)
+    | list | length > 0
+  retries: 90
+  delay: 10
+
+- name: Look for an existing hosted cluster
+  kubernetes.core.k8s_info:
+    api_version: hypershift.openshift.io/v1beta1
+    kind: HostedCluster
+    name: "{{ hcp_name }}"
+    namespace: "{{ hcp_namespace }}"
+  register: hcp_existing
+
+- name: Create the hosted cluster
+  ansible.builtin.command:
+    argv:
+      - hcp
+      - create
+      - cluster
+      - kubevirt
+      - --name={{ hcp_name }}
+      - --namespace={{ hcp_namespace }}
+      - --release-image={{ hcp_release_image }}
+      - --control-plane-availability-policy={{ hcp_control_plane_availability_policy }}
+      - --node-pool-replicas={{ hcp_node_pool_replicas }}
+      - --cores={{ hcp_cores }}
+      - --memory={{ hcp_memory }}
+      - --root-volume-size={{ hcp_root_volume_size }}
+      - --pull-secret={{ hcp_pull_secret | expanduser }}
+  when: hcp_existing.resources | length == 0
+  changed_when: true
+
+- name: Wait for the hosted control plane to become available
+  kubernetes.core.k8s_info:
+    api_version: hypershift.openshift.io/v1beta1
+    kind: HostedCluster
+    name: "{{ hcp_name }}"
+    namespace: "{{ hcp_namespace }}"
+  register: hcp_available
+  until: >
+    hcp_available.resources | length > 0
+    and hcp_available.resources[0].status.conditions | default([])
+    | selectattr('type', 'equalto', 'Available')
+    | selectattr('status', 'equalto', 'True') | list | length > 0
+  retries: 90
+  delay: 10
+
+# The generated kubeconfig points at the control plane's LoadBalancer address,
+# which is only reachable on the LAN. This route puts the API on the hub's
+# router instead, on 443, alongside every other hostname.
+- name: Expose the hosted cluster API through the hub router
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: route.openshift.io/v1
+      kind: Route
+      metadata:
+        name: "{{ hcp_name }}-api"
+        namespace: "{{ hcp_cp_namespace }}"
+      spec:
+        host: "{{ hcp_api_host }}"
+        port:
+          targetPort: 6443
+        to:
+          kind: Service
+          name: kube-apiserver
+        tls:
+          termination: passthrough
+
+- name: Serve the hub wildcard certificate on the hosted cluster API
+  kubernetes.core.k8s:
+    state: present
+    merge_type: merge
+    definition:
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      metadata:
+        name: "{{ hcp_name }}"
+        namespace: "{{ hcp_namespace }}"
+      spec:
+        configuration:
+          apiServer:
+            servingCerts:
+              namedCertificates:
+                - names:
+                    - "{{ hcp_api_host }}"
+                  servingCertificate:
+                    name: hub-apps-wildcard-tls
+
+# The HostedCluster controller rewrites the deployment a second or two after the
+# patch, so `oc rollout status` here would report success against the old
+# ReplicaSet. Waiting for the mounted secret instead is true whichever run
+# applied the patch, so it needs no "changed" guard.
+- name: Wait for the hosted API server to serve the new certificate
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: kube-apiserver
+    namespace: "{{ hcp_cp_namespace }}"
+  register: hcp_kas
+  until: >
+    hcp_kas.resources | default([]) | length > 0
+    and hcp_kas.resources[0].spec.template.spec.volumes | default([])
+    | selectattr('secret', 'defined')
+    | map(attribute='secret.secretName')
+    | select('equalto', 'hub-apps-wildcard-tls') | list | length > 0
+    and hcp_kas.resources[0].status.updatedReplicas | default(0) | int
+      >= hcp_kas.resources[0].spec.replicas | default(1) | int
+    and hcp_kas.resources[0].status.availableReplicas | default(0) | int
+      >= hcp_kas.resources[0].spec.replicas | default(1) | int
+  retries: 60
+  delay: 5
+
+- name: Read the generated hosted cluster kubeconfig
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    name: "{{ hcp_name }}-admin-kubeconfig"
+    namespace: "{{ hcp_namespace }}"
+  register: hcp_kubeconfig_secret
+  until: hcp_kubeconfig_secret.resources | length > 0
+  retries: 30
+  delay: 10
+  no_log: true
+
+- name: Parse the generated hosted cluster kubeconfig
+  ansible.builtin.set_fact:
+    hcp_generated_kubeconfig: "{{ hcp_kubeconfig_secret.resources[0].data.kubeconfig | b64decode | from_yaml }}"
+  no_log: true
+
+- name: Check the generated kubeconfig holds a single cluster entry
+  ansible.builtin.assert:
+    that: hcp_generated_kubeconfig.clusters | length == 1
+    fail_msg: Expected one cluster entry in the generated kubeconfig; the server rewrite below would pick the wrong one.
+
+- name: Create the kubeconfig directory
+  ansible.builtin.file:
+    path: "{{ hcp_kubeconfig_dir | expanduser }}"
+    state: directory
+    mode: "0700"
+
+# The cluster entry is rebuilt rather than merged: dropping
+# certificate-authority-data is the point, so the Let's Encrypt chain in the
+# system trust store is used instead of the hosted cluster's own root CA.
+- name: Write the hosted cluster kubeconfig for the external API hostname
+  ansible.builtin.copy:
+    content: >-
+      {{ hcp_generated_kubeconfig
+         | combine({'clusters': [{'name': hcp_generated_kubeconfig.clusters[0].name,
+                                  'cluster': {'server': 'https://' ~ hcp_api_host}}]})
+         | to_nice_yaml(indent=2, width=100000) }}
+    dest: "{{ hcp_kubeconfig }}"
+    mode: "0600"
+  no_log: true
+
+- name: Wait for the hosted cluster ingress operator over the external hostname
+  kubernetes.core.k8s_info:
+    api_version: config.openshift.io/v1
+    kind: ClusterOperator
+    name: ingress
+    kubeconfig: "{{ hcp_kubeconfig }}"
+  register: hcp_guest_ingress
+  # The lookup itself fails while the API server is rolling out the new
+  # certificate, so every guest-side condition has to survive a failed attempt.
+  until: >
+    hcp_guest_ingress.resources | default([]) | length > 0
+    and hcp_guest_ingress.resources[0].status.conditions | default([])
+    | selectattr('type', 'equalto', 'Available')
+    | selectattr('status', 'equalto', 'True') | list | length > 0
+  retries: 90
+  delay: 10
+
+- name: Read the hosted cluster's wildcard certificate from the hub
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    name: "{{ hcp_name }}-apps-tls"
+    namespace: "{{ hcp_namespace }}"
+  register: hcp_apps_tls
+  no_log: true
+
+# shortcut: the copy does not follow hub renewals, so a hosted cluster living
+# past the certificate's 90 days needs this role run again. Fine for throwaway
+# clusters; add a sync task if one ever becomes permanent.
+- name: Copy the wildcard certificate into the hosted cluster
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ hcp_kubeconfig }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: apps-wildcard-tls
+        namespace: openshift-ingress
+      type: kubernetes.io/tls
+      data:
+        tls.crt: "{{ hcp_apps_tls.resources[0].data['tls.crt'] }}"
+        tls.key: "{{ hcp_apps_tls.resources[0].data['tls.key'] }}"
+  no_log: true
+
+- name: Use the wildcard certificate on the hosted cluster router
+  kubernetes.core.k8s:
+    state: present
+    merge_type: merge
+    kubeconfig: "{{ hcp_kubeconfig }}"
+    definition:
+      apiVersion: operator.openshift.io/v1
+      kind: IngressController
+      metadata:
+        name: default
+        namespace: openshift-ingress-operator
+      spec:
+        defaultCertificate:
+          name: apps-wildcard-tls
+
+- name: Wait for the hosted cluster router to serve the wildcard certificate
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: router-default
+    namespace: openshift-ingress
+    kubeconfig: "{{ hcp_kubeconfig }}"
+  register: hcp_guest_router
+  until: >
+    hcp_guest_router.resources | default([]) | length > 0
+    and hcp_guest_router.resources[0].spec.template.spec.volumes | default([])
+    | selectattr('secret', 'defined')
+    | map(attribute='secret.secretName')
+    | select('equalto', 'apps-wildcard-tls') | list | length > 0
+    and hcp_guest_router.resources[0].status.updatedReplicas | default(0) | int
+      >= hcp_guest_router.resources[0].spec.replicas | default(1) | int
+    and hcp_guest_router.resources[0].status.availableReplicas | default(0) | int
+      >= hcp_guest_router.resources[0].spec.replicas | default(1) | int
+  retries: 60
+  delay: 5
+
+- name: Wait for the hosted cluster to finish installing
+  kubernetes.core.k8s_info:
+    api_version: config.openshift.io/v1
+    kind: ClusterVersion
+    name: version
+    kubeconfig: "{{ hcp_kubeconfig }}"
+  register: hcp_guest_version
+  until: >
+    hcp_guest_version.resources | default([]) | length > 0
+    and hcp_guest_version.resources[0].status.conditions | default([])
+    | selectattr('type', 'equalto', 'Available')
+    | selectattr('status', 'equalto', 'True') | list | length > 0
+  retries: 90
+  delay: 20
+
+# ClusterVersion Available only says the payload rolled out once. It stays true
+# through a later wobble, and the router certificate above is swapped after
+# that rollout: ingress can still be Progressing, or Degraded on stale canary
+# failures, while the cluster looks finished. Same gate as playbook.yml's
+# readiness check, so a hosted cluster is handed over on the same terms.
+- name: Wait for the hosted cluster operators to settle
+  ansible.builtin.command:
+    argv:
+      - oc
+      - wait
+      - clusteroperators
+      - --all
+      - --for=condition={{ item }}
+      - --timeout=10m
+      - --kubeconfig={{ hcp_kubeconfig }}
+  loop:
+    - Available=True
+    - Progressing=False
+    - Degraded=False
+  changed_when: false
+
+- name: Report the hosted cluster endpoints
+  ansible.builtin.debug:
+    msg:
+      - "API:        https://{{ hcp_api_host }}"
+      - "Console:    https://console-openshift-console.{{ hcp_guest_apps_domain }}"
+      - "Kubeconfig: KUBECONFIG={{ hcp_kubeconfig }}"
