@@ -1,0 +1,28 @@
+---
+- name: Warn about the e1000e rollout
+  ansible.builtin.debug:
+    msg: "Warning: installing or changing this MachineConfig can reboot master nodes and temporarily take the API offline on SNO."
+  when: not ansible_check_mode
+
+- name: Install the e1000e TSO-off rule on master nodes
+  kubernetes.core.k8s:
+    state: present
+    src: "{{ role_path }}/files/99-master-e1000e-tso-off.yaml"
+  register: e1000e_config
+
+- name: Wait for the master pool to finish rolling out the TSO-off rule
+  # Updated can still be True for the previous render immediately after applying the MachineConfig.
+  ansible.builtin.shell: |
+    set -ef
+    pool=$(oc --request-timeout=5s get mcp/master -o 'jsonpath={.status.conditions[?(@.type=="Updated")].status} {.status.configuration.name} {.spec.configuration.name}')
+    set -- $pool
+    [ "$#" -eq 3 ] && [ "$1" = True ] && [ "$2" = "$3" ] || exit 1
+    oc --request-timeout=5s get "mc/$2" -o 'jsonpath={.spec.config.storage.files[?(@.path=="/etc/udev/rules.d/99-e1000e-offload.rules")].contents.source}'
+  register: e1000e_rollout
+  changed_when: false
+  until:
+    - e1000e_rollout.rc == 0
+    - e1000e_rollout.stdout == e1000e_config.result.spec.config.storage.files[0].contents.source
+  retries: 90
+  delay: 20
+  when: not ansible_check_mode

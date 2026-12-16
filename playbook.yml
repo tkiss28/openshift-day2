@@ -41,3 +41,9 @@
       tags: [never, metallb]
     - role: mce
       tags: [never, mce]
+
+  post_tasks:
+    - name: Disable TSO on e1000e master NICs
+      ansible.builtin.import_role:
+        name: e1000e
+      tags: e1000e

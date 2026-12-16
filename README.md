@@ -107,6 +107,7 @@ To run tasks selectively `--tags` or `--skip-tags` can be used:
 | NooBaa object storage               | `noobaa` (opt-in)    | Installs ODF's standalone object gateway on LVM PVCs, without Ceph OSDs or raw-disk changes.                                                            |
 | MetalLB                             | `metallb` (opt-in)   | Installs MetalLB and advertises a reserved LAN address pool over Layer 2.                                                                                |
 | Multicluster engine / HyperShift    | `mce` (opt-in)       | Installs standalone multicluster engine, waits for its default HyperShift add-on on `local-cluster`, and allows wildcard routes so hosted cluster ingress can pass through the router. |
+| Intel e1000e TSO workaround         | `e1000e`             | Disables TSO on master NICs using `e1000e` and waits for the rollout.                                                                                    |
 
 The default router certificate covers the console and routes under the default
 ingress domain that do not specify their own certificate. It does **not**
@@ -122,6 +123,15 @@ The `podlimit` role runs by default before Virtualization. Applying a kubelet
 change through the Machine Config Operator can reboot the Dell SNO and
 interrupt its API. Use a maintenance window when the limit needs to change.
 Use `--skip-tags podlimit` on clusters where you do not want this setting.
+
+The `e1000e` role runs last by default. The first rollout can reboot the SNO;
+the playbook waits for the master pool through the API outage. To defer it,
+use `--skip-tags e1000e`. Verify `tcp-segmentation-offload: off`
+with the following command, substituting the node and device as necessary:
+```
+oc debug node/t7810 -- chroot /host ethtool -k enp0s25 | grep tcp-segmentation-offload
+```
+
 
 The `gitops` role grants the default Argo CD application-controller
 `cluster-admin` to deploy ssc-demo's cluster-scoped resources. Run only with

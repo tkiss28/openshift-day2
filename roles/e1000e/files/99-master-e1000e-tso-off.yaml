@@ -1,0 +1,18 @@
+---
+apiVersion: machineconfiguration.openshift.io/v1
+kind: MachineConfig
+metadata:
+  name: 99-master-e1000e-tso-off
+  labels:
+    machineconfiguration.openshift.io/role: master
+spec:
+  config:
+    ignition:
+      version: 3.2.0
+    storage:
+      files:
+        - path: /etc/udev/rules.d/99-e1000e-offload.rules
+          mode: 420
+          overwrite: true
+          contents:
+            source: data:,ACTION%3D%3D%22add%22%2C%20SUBSYSTEM%3D%3D%22net%22%2C%20DRIVERS%3D%3D%22e1000e%22%2C%20RUN%2B%3D%22%2Fusr%2Fsbin%2Fethtool%20-K%20%24name%20tso%20off%22%0A
